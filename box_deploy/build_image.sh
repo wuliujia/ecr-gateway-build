@@ -49,7 +49,7 @@ trap cleanup EXIT
 
 log "环境检查"
 [ "$(id -u)" -eq 0 ] || fail "请用 sudo / root 运行"
-for t in curl python3 losetup mount umount chroot grep sed tar gzip sha256sum; do
+for t in curl python3 sfdisk losetup mount umount chroot grep sed tar gzip sha256sum mknod; do
   command -v "$t" >/dev/null 2>&1 || fail "缺少命令：$t"
 done
 if ! command -v qemu-aarch64-static >/dev/null 2>&1; then
@@ -114,14 +114,28 @@ if [ ! -f "$IMG_FILE" ]; then
 fi
 
 # ---------- 2. 挂载镜像分区 ----------
-log "建立 loop 设备并挂载 rootfs"
-LOOP=$(losetup -fP --show "$IMG_FILE")
+log "按分区表偏移挂载 rootfs（不依赖 loop 分区节点）"
+# GitHub Actions runner 上 losetup -fP 偶发扫描不出 p1/p2，
+# 表现为 mount(2) system call failed: No such file or directory。
+# 改为从分区表读出起始扇区并用 offset 直接映射，行为确定、与 runner 无关。
+part_offset() {  # 1=BOOT(FAT), 2=rootfs(ext4)
+  sfdisk --json "$IMG_FILE" 2>/dev/null | python3 -c "
+import sys, json
+d = json.load(sys.stdin)['partitiontable']
+p = d['partitions'][int(sys.argv[1]) - 1]
+print(p['start'] * d.get('sectorsize', 512))
+" "$1"
+}
+ROOT_OFF=$(part_offset 2) || fail "读取 rootfs 分区偏移失败"
+BOOT_OFF=$(part_offset 1) || true
+[ -n "$ROOT_OFF" ] || fail "rootfs 分区偏移为空"
+LOOP=$(losetup -o "$ROOT_OFF" -f --show "$IMG_FILE") || fail "losetup 失败"
 [ -n "$LOOP" ] || fail "losetup 失败"
 # ophub 镜像：p1=BOOT(FAT), p2=rootfs(ext4)
-mount "${LOOP}p2" "$STAGE" || fail "挂载 rootfs 失败，分区布局可能不同"
+mount "$LOOP" "$STAGE" || fail "挂载 rootfs 失败，分区布局可能不同"
 MNT_ROOT=1
 mkdir -p "$BOOT"
-if mount "${LOOP}p1" "$BOOT" 2>/dev/null; then
+if [ -n "${BOOT_OFF:-}" ] && mount -o loop,offset="$BOOT_OFF" "$IMG_FILE" "$BOOT" 2>/dev/null; then
   MNT_BOOT=1
   # ---------- 固定 UNT403A 启动参数 ----------
   # ophub 镜像默认多 DTB 自适应；这里把 FDT/UBOOT 钉死为已确认版型，
