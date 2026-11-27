@@ -42,7 +42,9 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    # 必须 24.04：其 e2fsprogs 1.47+ 才认识 Armbian 6.18 镜像 ext4 的新特性，
+    # 22.04 的 1.46.5 会在 resize2fs 报 "Filesystem has unsupported feature(s)"。
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
 
     steps:
