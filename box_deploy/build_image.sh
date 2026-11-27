@@ -144,7 +144,8 @@ ROOT_SIZE=$(part_field 2 size) || fail "读取扩容后 p2 大小失败"
 log "rootfs offset=${ROOT_OFF} size=${ROOT_SIZE}（已扩容）"
 
 # offset + sizelimit 把 p2 映射成完整块设备，才能 e2fsck / resize2fs
-LOOP=$(losetup -o "$ROOT_OFF" -s "$ROOT_SIZE" -f --show "$IMG_FILE") || fail "losetup 失败"
+# 注意：Ubuntu 22.04 的 losetup 不支持短选项 -s，必须用 --sizelimit
+LOOP=$(losetup -o "$ROOT_OFF" --sizelimit "$ROOT_SIZE" -f --show "$IMG_FILE") || fail "losetup 失败"
 [ -n "$LOOP" ] || fail "losetup 失败"
 e2fsck -f -y "$LOOP" >/dev/null 2>&1 || true
 resize2fs "$LOOP" || fail "resize2fs 失败"
@@ -154,7 +155,7 @@ MNT_ROOT=1
 # ophub 镜像：p1=BOOT(FAT), p2=rootfs(ext4)
 mkdir -p "$BOOT"
 if [ -n "${BOOT_OFF:-}" ] && [ -n "${BOOT_SIZE:-}" ]; then
-  LOOP_BOOT=$(losetup -o "$BOOT_OFF" -s "$BOOT_SIZE" -f --show "$IMG_FILE") || LOOP_BOOT=""
+  LOOP_BOOT=$(losetup -o "$BOOT_OFF" --sizelimit "$BOOT_SIZE" -f --show "$IMG_FILE") || LOOP_BOOT=""
   if [ -n "$LOOP_BOOT" ] && { mount "$LOOP_BOOT" "$BOOT" 2>/dev/null || mount -t vfat "$LOOP_BOOT" "$BOOT" 2>/dev/null; }; then
     MNT_BOOT=1
   # ---------- 固定 UNT403A 启动参数 ----------
