@@ -105,6 +105,9 @@ if [ "${ENABLE_DESKTOP:-no}" = "yes" ]; then
     fonts-wqy-microhei network-manager-gnome dbus-x11 sudo"
   DESKTOP_OK=0
   for attempt in 1 2; do
+    # 上一轮若因空间不足中断，先修复 dpkg 状态并清缓存再重试
+    dpkg --configure -a 2>/dev/null || true
+    apt-get clean || true
     apt-get update -qq || true
     if apt-get install -y -qq --no-install-recommends $DESKTOP_PKGS; then
       DESKTOP_OK=1; break

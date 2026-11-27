@@ -26,6 +26,7 @@ WORK_DIR="$HERE/work"
 STAGE="$WORK_DIR/rootfs"
 BOOT="$STAGE/boot"
 LOOP=""
+LOOP_BOOT=""
 MNT_ROOT=0
 MNT_BOOT=0
 MNT_PROC=0
@@ -43,13 +44,14 @@ cleanup() {
   if [ "$MNT_PROC" = 1 ]; then umount "$STAGE/proc" 2>/dev/null; fi
   if [ "$MNT_ROOT" = 1 ]; then umount "$STAGE" 2>/dev/null; fi
   if [ -n "$LOOP" ]; then losetup -d "$LOOP" 2>/dev/null; fi
+  if [ -n "$LOOP_BOOT" ]; then losetup -d "$LOOP_BOOT" 2>/dev/null; fi
   set -e
 }
 trap cleanup EXIT
 
 log "环境检查"
 [ "$(id -u)" -eq 0 ] || fail "请用 sudo / root 运行"
-for t in curl python3 sfdisk losetup mount umount chroot grep sed tar gzip sha256sum mknod; do
+for t in curl python3 sfdisk truncate e2fsck resize2fs losetup mount umount chroot grep sed tar gzip sha256sum mknod; do
   command -v "$t" >/dev/null 2>&1 || fail "缺少命令：$t"
 done
 if ! command -v qemu-aarch64-static >/dev/null 2>&1; then
@@ -113,30 +115,48 @@ if [ ! -f "$IMG_FILE" ]; then
   gzip -dkf "$IMG_GZ"
 fi
 
-# ---------- 2. 挂载镜像分区 ----------
-log "按分区表偏移挂载 rootfs（不依赖 loop 分区节点）"
-# GitHub Actions runner 上 losetup -fP 偶发扫描不出 p1/p2，
-# 表现为 mount(2) system call failed: No such file or directory。
-# 改为从分区表读出起始扇区并用 offset 直接映射，行为确定、与 runner 无关。
-part_offset() {  # 1=BOOT(FAT), 2=rootfs(ext4)
+# ---------- 2. 扩容并挂载镜像分区 ----------
+log "扩容 rootfs 并挂载（桌面包约需额外 1.5GB）"
+# ophub server 镜像的 rootfs 分区只剩约 1GB，装 XFCE + Chromium 实测会
+# "No space left on device"（第四次在线构建）。先把镜像文件追加 2GB 稀疏空间，
+# 把 p2 扩到磁盘末尾，再 e2fsck + resize2fs，最后按 offset 映射挂载。
+truncate -s +2G "$IMG_FILE" || fail "扩容镜像文件失败"
+
+part_field() {  # idx field(start|size) -> 字节
   sfdisk --json "$IMG_FILE" 2>/dev/null | python3 -c "
 import sys, json
 d = json.load(sys.stdin)['partitiontable']
 p = d['partitions'][int(sys.argv[1]) - 1]
-print(p['start'] * d.get('sectorsize', 512))
-" "$1"
+print(p[sys.argv[2]] * d.get('sectorsize', 512))
+" "$1" "$2"
 }
-ROOT_OFF=$(part_offset 2) || fail "读取 rootfs 分区偏移失败"
-BOOT_OFF=$(part_offset 1) || true
+LABEL=$(sfdisk --json "$IMG_FILE" 2>/dev/null | python3 -c "import sys,json;print(json.load(sys.stdin)['partitiontable']['label'])")
+[ "$LABEL" = "dos" ] || log "警告：分区表为 $LABEL，扩容按 dos 布局执行"
+ROOT_OFF=$(part_field 2 start) || fail "读取 rootfs 分区偏移失败"
+BOOT_OFF=$(part_field 1 start) || true
+BOOT_SIZE=$(part_field 1 size) || true
 [ -n "$ROOT_OFF" ] || fail "rootfs 分区偏移为空"
-LOOP=$(losetup -o "$ROOT_OFF" -f --show "$IMG_FILE") || fail "losetup 失败"
+
+# 只改第 2 分区：起始扇区不变，大小扩到磁盘末尾
+printf ',+\n' | sfdisk --no-reread -N 2 "$IMG_FILE" >/dev/null 2>&1 \
+  || fail "扩展 p2 分区表失败"
+ROOT_SIZE=$(part_field 2 size) || fail "读取扩容后 p2 大小失败"
+log "rootfs offset=${ROOT_OFF} size=${ROOT_SIZE}（已扩容）"
+
+# offset + sizelimit 把 p2 映射成完整块设备，才能 e2fsck / resize2fs
+LOOP=$(losetup -o "$ROOT_OFF" -s "$ROOT_SIZE" -f --show "$IMG_FILE") || fail "losetup 失败"
 [ -n "$LOOP" ] || fail "losetup 失败"
-# ophub 镜像：p1=BOOT(FAT), p2=rootfs(ext4)
+e2fsck -f -y "$LOOP" >/dev/null 2>&1 || true
+resize2fs "$LOOP" || fail "resize2fs 失败"
 mount "$LOOP" "$STAGE" || fail "挂载 rootfs 失败，分区布局可能不同"
 MNT_ROOT=1
+
+# ophub 镜像：p1=BOOT(FAT), p2=rootfs(ext4)
 mkdir -p "$BOOT"
-if [ -n "${BOOT_OFF:-}" ] && mount -o loop,offset="$BOOT_OFF" "$IMG_FILE" "$BOOT" 2>/dev/null; then
-  MNT_BOOT=1
+if [ -n "${BOOT_OFF:-}" ] && [ -n "${BOOT_SIZE:-}" ]; then
+  LOOP_BOOT=$(losetup -o "$BOOT_OFF" -s "$BOOT_SIZE" -f --show "$IMG_FILE") || LOOP_BOOT=""
+  if [ -n "$LOOP_BOOT" ] && { mount "$LOOP_BOOT" "$BOOT" 2>/dev/null || mount -t vfat "$LOOP_BOOT" "$BOOT" 2>/dev/null; }; then
+    MNT_BOOT=1
   # ---------- 固定 UNT403A 启动参数 ----------
   # ophub 镜像默认多 DTB 自适应；这里把 FDT/UBOOT 钉死为已确认版型，
   # 避免开机选错 DTB 导致黑屏或网卡不可用。
@@ -158,6 +178,7 @@ if [ -n "${BOOT_OFF:-}" ] && mount -o loop,offset="$BOOT_OFF" "$IMG_FILE" "$BOOT
   fi
 else
   log "警告：BOOT 分区挂载失败，跳过 DTB 固定（不影响软件预装）"
+fi
 fi
 
 # ---------- 3. 复制部署文件进镜像 ----------
@@ -209,6 +230,11 @@ mkdev random  c 1 8 666
 mkdev urandom c 1 9 666
 mkdev tty     c 5 0 666
 mkdev ptmx    c 5 2 666
+# armbian-apt-updates 等脚本会用 /dev/fd/63，chroot 镜像里常缺这些链接
+ln -sfn /proc/self/fd   "$STAGE/dev/fd"     2>/dev/null || true
+ln -sfn /proc/self/fd/0 "$STAGE/dev/stdin"  2>/dev/null || true
+ln -sfn /proc/self/fd/1 "$STAGE/dev/stdout" 2>/dev/null || true
+ln -sfn /proc/self/fd/2 "$STAGE/dev/stderr" 2>/dev/null || true
 if mount -t proc   proc   "$STAGE/proc";    then MNT_PROC=1; else log "警告：proc 挂载失败"; fi
 if mount -t sysfs  sysfs  "$STAGE/sys";     then MNT_SYS=1;  else log "警告：sysfs 挂载失败"; fi
 if mount -t devpts devpts "$STAGE/dev/pts"; then MNT_PTS=1;  else log "警告：devpts 挂载失败"; fi
@@ -256,6 +282,7 @@ if [ "$MNT_SYS" = 1 ]; then umount "$STAGE/sys"; MNT_SYS=0; fi
 if [ "$MNT_PROC" = 1 ]; then umount "$STAGE/proc"; MNT_PROC=0; fi
 umount "$STAGE"; MNT_ROOT=0
 losetup -d "$LOOP"; LOOP=""
+if [ -n "$LOOP_BOOT" ]; then losetup -d "$LOOP_BOOT"; LOOP_BOOT=""; fi
 
 # 带时分：同一天多次重建也不会覆盖上一次归档固件（主线要求每次定稿独立留档）
 FINAL="$OUT_DIR/ECR-Gateway-${ARMBIAN_KERNEL}-$(date +%Y%m%d-%H%M).img"
