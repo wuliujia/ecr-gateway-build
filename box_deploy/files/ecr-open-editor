@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# HDMI 桌面上的「ECR 高级设置」入口：用 USB 鼠标进入 Node-RED 1880 编辑器
+#
+# 背景：8080 监控大屏是只读的，鼠标不能编辑/拖拽调整页面。
+#       数据处理逻辑（脏数据过滤、量程钳位、反射 >20W 告警、温度 >=35℃ 开机判据、
+#       CSV 落盘路径、Topic）都在 Node-RED 的流程里，必须进 1880 编辑器才能改。
+# 为什么需要这个脚本：Chromium 以 --kiosk 全屏打开 8080，没有地址栏，
+#       Ctrl+L / Ctrl+T / F11 被拦截，本机鼠标无法输入 1880 地址。
+# 内存策略：2GB 内存不宜同时跑两个 Chromium。这里先关掉 kiosk 大屏，
+#       再开一个普通窗口的 Chromium 进 1880；维护完双击桌面「ECR 监控面板」恢复大屏。
+set -u
+PORT="${NODE_RED_PORT:-1880}"
+URL="http://127.0.0.1:${PORT}/"
+
+# 只杀带 --kiosk 的大屏实例，不影响编辑器自身，也不会误杀桌面其它程序
+pkill -f 'chromium.*--kiosk' 2>/dev/null || true
+sleep 1
+
+# Node-RED 启动较慢（加载 palette），等它就绪再开浏览器，避免显示连接失败页
+for _ in $(seq 1 30); do
+  curl -fsS -o /dev/null "$URL" && break
+  sleep 1
+done
+
+exec chromium --no-sandbox --disable-gpu --disable-dev-shm-usage \
+  --disable-session-crashed-bubble --disable-infobars \
+  --disable-extensions --disable-sync \
+  --disable-features=Translate,BackForwardCache,MediaRouter \
+  --js-flags="--max-old-space-size=192" \
+  --renderer-process-limit=2 --window-size=1280,720 \
+  --user-data-dir="${HOME}/.config/chromium-ecr-editor" \
+  "$URL"

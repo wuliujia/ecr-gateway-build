@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ECR Monitor
+Comment=Open local ECR microwave power monitor dashboard
+Exec=/usr/local/bin/ecr-open-dashboard
+Terminal=false
+NoDisplay=false
+X-GNOME-Autostart-enabled=true

@@ -1,0 +1,18 @@
+[Unit]
+Description=ECR MQTT telemetry collector
+After=network-online.target mosquitto.service
+Wants=network-online.target
+Requires=mosquitto.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/ecr_collector.py
+Restart=always
+RestartSec=5
+Environment=ECR_MQTT_HOST=127.0.0.1
+Environment=ECR_MQTT_PORT=1884
+Environment=ECR_HTTP_PORT=8080
+Environment=ECR_DB=/var/lib/ecr/ecr.db
+
+[Install]
+WantedBy=multi-user.target

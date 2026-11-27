@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# 桌面上的「ECR 网络配网」图标：在终端里引导本机键鼠配置网络
+set -u
+echo "============================================"
+echo " ECR 网关本机配网（HDMI 显示器 + USB 键鼠）"
+echo "============================================"
+echo
+echo "选择接入方式："
+echo "  1) 无线 WiFi（扫描并输入 SSID/密码）"
+echo "  2) 有线网络（eth0，DHCP 探网段后设静态 132）"
+echo "  3) 取消"
+printf '请输入 1/2/3: '
+read -r choice
+case "$choice" in
+  1) sudo /usr/local/bin/ecr_field_setup ;;
+  2) sudo /usr/local/bin/ecr_field_setup --wired ;;
+  *) echo "已取消"; exit 0 ;;
+esac
+echo
+echo "配置结束。按回车关闭本窗口..."
+read -r _ || true

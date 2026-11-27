@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ECR 监控面板
+Comment=重新全屏打开本地 8080 监控大屏（维护结束后恢复显示）
+Exec=/usr/local/bin/ecr-open-dashboard
+Icon=utilities-system-monitor
+Terminal=false
+NoDisplay=false

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ECR 高级设置（Node-RED）
+Comment=打开 Node-RED 编辑器，用鼠标修改数据处理逻辑与告警阈值
+Exec=/usr/local/bin/ecr-open-editor
+Icon=applications-development
+Terminal=false
+NoDisplay=false

@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# ============================================================
+# ECR 机顶盒镜像定制 — 宿主机端（需要 Linux + root）
+#
+# 用法：
+#   sudo bash build_image.sh
+#
+# 流程：
+#   1. 从 ophub/amlogic-s9xxx-armbian 下载 bookworm arm64 镜像
+#   2. 用 losetup 挂载镜像分区
+#   3. 把部署文件复制进 rootfs，用 qemu-aarch64-static chroot
+#   4. 在 chroot 内安装并配置 Mosquitto / Node-RED / 采集服务 /
+#      RTL8188EU 驱动 / NTP / 首启动脚本
+#   5. 卸载、压缩并输出 .img.gz + sha256
+#
+# 产物：out/ECR-Gateway-<kernel>-<date>.img.gz + .img.gz.sha256
+# ============================================================
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091
+source "$HERE/config.env"
+
+OUT_DIR="$HERE/out"
+WORK_DIR="$HERE/work"
+STAGE="$WORK_DIR/rootfs"
+BOOT="$STAGE/boot"
+LOOP=""
+MNT_ROOT=0
+MNT_BOOT=0
+
+log() { printf '\n[%s] %s\n' "$(date '+%H:%M:%S')" "$*"; }
+fail() { printf '\n[ERROR] %s\n' "$*" >&2; exit 1; }
+
+cleanup() {
+  set +e
+  if [ "$MNT_BOOT" = 1 ]; then umount "$BOOT" 2>/dev/null; fi
+  if [ "$MNT_ROOT" = 1 ]; then umount "$STAGE" 2>/dev/null; fi
+  if [ -n "$LOOP" ]; then losetup -d "$LOOP" 2>/dev/null; fi
+  set -e
+}
+trap cleanup EXIT
+
+log "环境检查"
+[ "$(id -u)" -eq 0 ] || fail "请用 sudo / root 运行"
+for t in curl python3 losetup mount umount chroot grep sed tar gzip sha256sum; do
+  command -v "$t" >/dev/null 2>&1 || fail "缺少命令：$t"
+done
+if ! command -v qemu-aarch64-static >/dev/null 2>&1; then
+  log "安装 qemu-user-static（用于 chroot 运行 arm64）"
+  apt-get update -qq
+  apt-get install -y -qq qemu-user-static binfmt-support
+fi
+
+mkdir -p "$OUT_DIR" "$WORK_DIR" "$STAGE"
+
+# ---------- 1. 定位并下载基础镜像 ----------
+log "查询 ophub release 资产：$ARMBIAN_TAG / kernel $ARMBIAN_KERNEL"
+API="https://api.github.com/repos/ophub/amlogic-s9xxx-armbian/releases/tags/${ARMBIAN_TAG}"
+ASSET_JSON="$WORK_DIR/assets.json"
+curl -fsSL --retry 3 "$API" -o "$ASSET_JSON" \
+  || fail "无法访问 GitHub API，请检查网络或 ARMBIAN_TAG"
+
+IMG_NAME=$(python3 - "$ASSET_JSON" "$ARMBIAN_KERNEL" "$DTB_NAME" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding='utf-8'))
+kernel = sys.argv[2]
+dtb = sys.argv[3]                      # meson-g12a-s905l3a-m401a.dtb
+board = dtb.replace('meson-g12a-', '').replace('.dtb', '')   # s905l3a-m401a
+assets = [a['name'] for a in data.get('assets', []) if a['name'].endswith('.img.gz')]
+
+# 1) 板型专用镜像（最稳：出厂已带该板 DTB/U-Boot）
+dedicated = [n for n in assets
+             if 'bookworm' in n and board in n and kernel in n and 'amlogic' in n]
+# 2) 通用 trunk 镜像（手工钉 DTB/U-Boot 已由下方 uEnv.txt 处理）
+trunk = [n for n in assets
+         if 'bookworm_arm64' in n and 'trunk' in n and kernel in n]
+
+if dedicated:
+    print('DEDICATED|' + sorted(dedicated)[-1])
+elif trunk:
+    print('TRUNK|' + sorted(trunk)[-1])
+else:
+    sys.exit('未找到匹配镜像（专用/通用均无），请调整 ARMBIAN_KERNEL 或 ARMBIAN_TAG')
+PY
+) || fail "镜像资产解析失败"
+IMG_KIND="${IMG_NAME%%|*}"
+IMG_NAME="${IMG_NAME#*|}"
+log "选中镜像[$IMG_KIND]：$IMG_NAME"
+if [ "$IMG_KIND" = "TRUNK" ]; then
+  log "专用镜像在该内核版本不存在，使用通用 trunk + 手工固定 DTB/U-Boot（见 uEnv.txt）"
+fi
+
+IMG_GZ="$WORK_DIR/$IMG_NAME"
+if [ ! -f "$IMG_GZ" ]; then
+  URL="https://github.com/ophub/amlogic-s9xxx-armbian/releases/download/${ARMBIAN_TAG}/${IMG_NAME}"
+  log "下载镜像（约 1GB，请耐心）"
+  curl -fL --retry 3 --progress-bar "$URL" -o "$IMG_GZ" \
+    || fail "镜像下载失败"
+else
+  log "复用已下载镜像：$IMG_GZ"
+fi
+
+IMG_FILE="${IMG_GZ%.gz}"
+if [ ! -f "$IMG_FILE" ]; then
+  log "解压镜像"
+  gzip -dkf "$IMG_GZ"
+fi
+
+# ---------- 2. 挂载镜像分区 ----------
+log "建立 loop 设备并挂载 rootfs"
+LOOP=$(losetup -fP --show "$IMG_FILE")
+[ -n "$LOOP" ] || fail "losetup 失败"
+# ophub 镜像：p1=BOOT(FAT), p2=rootfs(ext4)
+mount "${LOOP}p2" "$STAGE" || fail "挂载 rootfs 失败，分区布局可能不同"
+MNT_ROOT=1
+mkdir -p "$BOOT"
+if mount "${LOOP}p1" "$BOOT" 2>/dev/null; then
+  MNT_BOOT=1
+  # ---------- 固定 UNT403A 启动参数 ----------
+  # ophub 镜像默认多 DTB 自适应；这里把 FDT/UBOOT 钉死为已确认版型，
+  # 避免开机选错 DTB 导致黑屏或网卡不可用。
+  UENV="$BOOT/uEnv.txt"
+  if [ -f "$UENV" ]; then
+    log "固定启动参数：FDT=$DTB_NAME  UBOOT=$U_BOOT"
+    if grep -q '^FDT=' "$UENV"; then
+      sed -i "s|^FDT=.*|FDT=/dtb/amlogic/${DTB_NAME}|" "$UENV"
+    else
+      echo "FDT=/dtb/amlogic/${DTB_NAME}" >> "$UENV"
+    fi
+    if grep -q '^UBOOT=' "$UENV"; then
+      sed -i "s|^UBOOT=.*|UBOOT=/${U_BOOT}|" "$UENV"
+    else
+      echo "UBOOT=/${U_BOOT}" >> "$UENV"
+    fi
+  else
+    log "警告：未找到 $UENV，跳过 DTB 固定（镜像可能用其它启动布局）"
+  fi
+else
+  log "警告：BOOT 分区挂载失败，跳过 DTB 固定（不影响软件预装）"
+fi
+
+# ---------- 3. 复制部署文件进镜像 ----------
+log "注入部署脚本与配置"
+PROV_DIR="$STAGE/root/ecr-provision"
+mkdir -p "$PROV_DIR/files"
+cp "$HERE/config.env" "$PROV_DIR/config.env"
+cp "$HERE/provision_inside.sh" "$PROV_DIR/provision_inside.sh"
+cp "$HERE/firstboot.sh" "$PROV_DIR/firstboot.sh"
+cp "$HERE/files/"* "$PROV_DIR/files/"
+chmod +x "$PROV_DIR/provision_inside.sh" "$PROV_DIR/firstboot.sh" "$PROV_DIR/files/"*.sh 2>/dev/null || true
+
+cp /usr/bin/qemu-aarch64-static "$STAGE/usr/bin/qemu-aarch64-static"
+
+# DNS for chroot
+mkdir -p "$STAGE/etc"
+cp "$STAGE/etc/resolv.conf" "$WORK_DIR/resolv.conf.bak" 2>/dev/null || true
+cp /etc/resolv.conf "$STAGE/etc/resolv.conf"
+
+# ---------- 4. chroot 内安装全部环境与软件 ----------
+log "在 chroot 内安装并配置（这一步耗时最长）"
+chroot "$STAGE" /usr/bin/qemu-aarch64-static /bin/bash \
+  /root/ecr-provision/provision_inside.sh \
+  || fail "chroot 预装失败，请查看上方日志"
+
+# 恢复镜像自身的 resolv.conf
+cp "$WORK_DIR/resolv.conf.bak" "$STAGE/etc/resolv.conf" 2>/dev/null || true
+rm -f "$STAGE/usr/bin/qemu-aarch64-static"
+
+# ---------- 5. 卸载并输出成品 ----------
+log "卸载并生成校验值"
+if [ "$MNT_BOOT" = 1 ]; then umount "$BOOT"; MNT_BOOT=0; fi
+umount "$STAGE"; MNT_ROOT=0
+losetup -d "$LOOP"; LOOP=""
+
+FINAL="$OUT_DIR/ECR-Gateway-${ARMBIAN_KERNEL}-$(date +%Y%m%d).img"
+mv -f "$IMG_FILE" "$FINAL"
+
+# 关键：GitHub Release 单资产上限 2GB，裸 .img 常有 4-8GB，必须先压缩。
+# gzip 默认删除源文件，压缩后只留 .img.gz，也省 GitHub Actions 磁盘。
+# 工作流的 `gh release create ... *.img.gz *.sha256` 依赖这个产物名。
+log "压缩成品镜像（产出 .img.gz，约数分钟）"
+gzip -6 -f "$FINAL"
+FINAL_GZ="${FINAL}.gz"
+( cd "$OUT_DIR" && sha256sum "$(basename "$FINAL_GZ")" > "$(basename "$FINAL_GZ").sha256" )
+
+log "完成：$FINAL_GZ"
+cat "${FINAL_GZ}.sha256"
+log "写盘：Windows 用 balenaEtcher/Rufus（支持 .gz 自动解压）；Linux 用 gunzip -c ${FINAL_GZ} | dd of=/dev/sdX bs=4M status=progress"
+log "首次从 USB 启动后，在盒子上执行 armbian-install 写入 eMMC（详见 README）"

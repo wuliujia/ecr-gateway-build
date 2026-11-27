@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ECR 微波功率源监测 — 静态演示</title>
+<style>
+/* 样式与 box_deploy/files/ecr_collector.py 中真实面板一致 */
+html,body{height:100%}
+body{font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;margin:0;background:#f4f6f8;color:#222;
+  display:flex;flex-direction:column;overflow:hidden}
+header{flex:0 0 auto;background:#12365b;color:#fff;padding:9px 18px;font-size:17px;
+  display:flex;justify-content:space-between;align-items:center}
+.stamp{font-size:12px;font-weight:400;opacity:.85}
+.badge{font-size:10px;background:#b71c1c;color:#fff;padding:2px 7px;border-radius:10px;margin-left:8px}
+.net-alert{flex:0 0 auto;background:#b71c1c;color:#fff;padding:8px 18px;font-size:13px;font-weight:600}
+.wrap{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;gap:7px;padding:7px 12px;overflow:hidden}
+.top{flex:0 0 210px;display:grid;grid-template-columns:1.05fr 1fr;gap:9px;min-height:0}
+.gauges{display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:8px;min-height:0}
+.card{background:#fff;border:1px solid #dde3e8;border-radius:8px;padding:8px 10px;min-height:0;display:flex;flex-direction:column}
+.gauge .gt{color:#556;font-size:12px;flex:0 0 auto;text-align:center}
+.cwrap{flex:1 1 auto;min-height:0}
+canvas{width:100%;height:100%;display:block}
+.status .row{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:#556;flex:1}
+.status .row b{font-size:14px;color:#222;font-weight:600}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;background:#999}
+.ok{background:#1a9c56}.bad{background:#d8342b}
+.warn{color:#c62828;font-weight:600}
+.running{color:#1a9c56;font-weight:600;animation:runblink 2.5s ease-in-out infinite}
+@keyframes runblink{0%,100%{opacity:1}50%{opacity:.35}}
+.panel{background:#fff;border:1px solid #dde3e8;border-radius:8px;padding:8px 12px;display:flex;flex-direction:column;min-height:0}
+.panel h2{font-size:13px;margin:0 0 4px;font-weight:600;display:flex;justify-content:space-between}
+.hint{font-size:11px;color:#889;font-weight:400}
+.lg{display:inline-block;width:10px;height:10px;border-radius:2px;vertical-align:-1px;margin:0 3px 0 9px}
+.hint .lg:first-child{margin-left:0}
+h2.stacked{display:block;text-align:center}
+h2.stacked .hint{display:block;margin-top:2px}
+.chart-panel{flex:1 1 0}
+table{width:100%;border-collapse:collapse;font-size:11px}
+th,td{text-align:left;padding:3px 7px;border-bottom:1px solid #e6eaee}
+th{color:#667;font-weight:600;background:#f7f9fa}
+tr.total td{font-weight:600;background:#fafbfc}
+.tblwrap{flex:1 1 auto;min-height:0;overflow:auto}
+footer{flex:0 0 auto;color:#889;font-size:10px;text-align:center;padding:4px}
+</style>
+</head>
+<body>
+<header>
+  <span>ECR 微波功率源 · 本地监测 <span class="badge">静态 DEMO · 模拟数据</span></span>
+  <span class="stamp">最后更新 <b id="updated">--:--:--</b></span>
+</header>
+<div class="net-alert" style="display:none"></div>
+<div class="wrap">
+  <div class="top">
+    <div class="gauges">
+      <div class="card gauge"><div class="gt">控制电压 Vct</div><div class="cwrap"><canvas id="gVct" role="img" aria-label="控制电压仪表">仪表</canvas></div></div>
+      <div class="card gauge"><div class="gt">正向功率 OPD</div><div class="cwrap"><canvas id="gOpd" role="img" aria-label="正向功率仪表">仪表</canvas></div></div>
+      <div class="card gauge"><div class="gt">反射功率 RPD</div><div class="cwrap"><canvas id="gRpd" role="img" aria-label="反射功率仪表">仪表</canvas></div></div>
+      <div class="card status">
+        <div class="row"><span>状态</span><span><span class="dot ok"></span><b>在线</b></span></div>
+        <div class="row"><span>温度</span><b><span id="temperature">--</span> ℃</b></div>
+        <div class="row"><span>电流</span><b><span id="current">--</span> A</b></div>
+        <div class="row"><span>告警</span><b id="alarmText">正常</b></div>
+      </div>
+    </div>
+    <div class="panel">
+      <h2 class="stacked"><span>开机时长统计</span><span class="hint">温度 ≥ 35℃ 视为开机 · 最近 7 天</span></h2>
+      <div class="tblwrap"><table><thead><tr><th>开机时间</th><th>关机时间</th><th>时长（M）</th></tr></thead>
+      <tbody id="sessionsBody"></tbody></table></div>
+    </div>
+  </div>
+  <div class="panel chart-panel">
+    <h2><span>功率与温度</span><span class="hint"><i class="lg" style="background:#1a9c56"></i>正向功率 OPD<i class="lg" style="background:#d8342b"></i>反射功率 RPD<i class="lg" style="background:#e07b16"></i>温度</span></h2>
+    <div class="cwrap"><canvas id="chart1" role="img" aria-label="功率与温度双纵轴曲线">曲线</canvas></div>
+  </div>
+  <div class="panel chart-panel">
+    <h2><span>控制电压与电流</span><span class="hint"><i class="lg" style="background:#12365b"></i>控制电压 Vct<i class="lg" style="background:#7b3fa1"></i>电流</span></h2>
+    <div class="cwrap"><canvas id="chart2" role="img" aria-label="控制电压与电流双纵轴曲线">曲线</canvas></div>
+  </div>
+</div>
+<footer>数据保存在机顶盒 /var/lib/ecr/ecr.db · 设备每 2 秒上报入库 · 本页每 5 秒刷新（本文件为静态演示，数据非真实上报）</footer>
+<script>
+const $=id=>document.getElementById(id);
+function fmt(v,d=2){return (v===null||v===undefined)?'--':Number(v).toFixed(d)}
+function gauge(id,value,max,unit,color){
+  const c=$(id),x=c.getContext('2d'),dpr=devicePixelRatio||1;
+  const W=c.width=Math.max(1,c.clientWidth*dpr),H=c.height=Math.max(1,c.clientHeight*dpr);
+  x.clearRect(0,0,W,H);
+  const cx=W/2,cy=H*0.80,r=Math.min(W*0.34,H*0.58);
+  const a0=Math.PI*0.85,a1=Math.PI*2.15;
+  x.lineCap='round';x.lineWidth=Math.max(7,9*dpr);
+  x.strokeStyle='#eceff2';x.beginPath();x.arc(cx,cy,r,a0,a1);x.stroke();
+  const v=Math.max(0,Math.min(max,Number(value)||0));
+  x.strokeStyle=color;x.beginPath();x.arc(cx,cy,r,a0,a0+(a1-a0)*(v/max));x.stroke();
+  x.textAlign='center';x.fillStyle='#222';x.font='600 '+(17*dpr)+'px sans-serif';
+  x.fillText(fmt(v,2),cx,cy-5*dpr);
+  x.fillStyle='#778';x.font=(10*dpr)+'px sans-serif';
+  x.fillText(unit+' · 余 '+fmt(max-v,2),cx,cy+12*dpr);
+}
+function dualChart(id,rows,cfg){
+  const c=$(id),x=c.getContext('2d'),dpr=devicePixelRatio||1;
+  const W=c.width=Math.max(1,c.clientWidth*dpr),H=c.height=Math.max(1,c.clientHeight*dpr);
+  x.clearRect(0,0,W,H);x.fillStyle='#fff';x.fillRect(0,0,W,H);
+  const L=40*dpr,R=42*dpr,T=8*dpr,B=17*dpr,pw=W-L-R,ph=H-T-B;
+  if(pw<=0||ph<=0)return;
+  const t1=Math.floor(Date.now()/1000),SPAN=10*3600,t0=t1-SPAN;
+  x.font=(10*dpr)+'px sans-serif';
+  for(let i=0;i<=4;i++){
+    const y=T+ph*i/4;
+    x.strokeStyle='#e8ecf0';x.lineWidth=1;x.beginPath();x.moveTo(L,y);x.lineTo(W-R,y);x.stroke();
+    x.fillStyle='#889';x.textAlign='right';x.fillText((cfg.lmax*(4-i)/4).toFixed(cfg.ld||0),L-4*dpr,y+3*dpr);
+    x.textAlign='left';x.fillText((cfg.rmax*(4-i)/4).toFixed(cfg.rd||0),W-R+4*dpr,y+3*dpr);
+  }
+  for(let i=0;i<=5;i++){
+    const px=L+pw*i/5;
+    x.strokeStyle='#f1f4f6';x.beginPath();x.moveTo(px,T);x.lineTo(px,T+ph);x.stroke();
+    x.fillStyle='#889';x.textAlign='center';x.fillText(i===5?'现在':'-'+(10-2*i)+'h',px,H-4*dpr);
+  }
+  function line(key,max,color){
+    if(!rows.length)return;
+    x.beginPath();x.strokeStyle=color;x.lineWidth=1.8*dpr;
+    let started=false;
+    rows.forEach(r=>{
+      const ts=Number(r.ts)||0;if(ts<t0||ts>t1+60)return;
+      const px=L+pw*(ts-t0)/SPAN;
+      const py=T+ph-(Math.max(0,Math.min(max,Number(r[key])||0))/max)*ph;
+      if(!started){x.moveTo(px,py);started=true}else x.lineTo(px,py);
+    });
+    x.stroke();
+  }
+  cfg.lines.forEach(l=>line(l.key,l.max,l.color));
+  x.textAlign='left';
+}
+function renderSessions(ss){
+  const b=$('sessionsBody');
+  let total=0;
+  const out=ss.slice().reverse().map(s=>{   // 最新一段排最上面
+    total+=s.duration_min;
+    return '<tr><td>'+s.start+'</td><td'+(s.running?' class="running"':'')+'>'+s.end+'</td><td>'+s.duration_min+'</td></tr>';
+  });
+  out.push('<tr class="total"><td>合计</td><td></td><td>'+total+'</td></tr>');
+  b.innerHTML=out.join('');
+}
+// 生成最近 10 小时、每 150 秒一点的模拟数据（共 240 点）
+const now=Math.floor(Date.now()/1000),SPAN=10*3600,N=240;
+const rows=[];
+for(let i=0;i<N;i++){
+  const p=i/(N-1),ts=Math.floor(now-SPAN+SPAN*p);
+  const drift=0.16*Math.sin(p*Math.PI*2.3)+0.06*Math.sin(p*Math.PI*11);
+  let temp;
+  if(p<0.18) temp=30;                       // 开机前：低于 35℃
+  else if(p<0.55) temp=44+3*drift;          // 第一段开机
+  else if(p<0.63) temp=31+1.5*drift;        // 停机
+  else temp=46+3*drift;                     // 第二段开机（运行中）
+  rows.push({
+    ts:ts,
+    vct:temp<35?0:(2.74+0.05*drift),
+    opd:temp<35?0:Math.max(0,152+16*drift+3*Math.sin(p*47)),
+    rpd:temp<35?0:Math.max(0,1.4+1.2*Math.max(0,Math.sin(p*9.1))*Math.sin(p*23)),
+    current:temp<35?0:Math.max(0,8.3+2.6*drift+0.4*Math.sin(p*29)),
+    temperature:Math.round(temp)
+  });
+}
+const sessions=[
+  {start:'11-26 15:42',end:'11-26 19:18',duration_min:216,running:false},
+  {start:'11-26 20:05',end:'11-26 22:47',duration_min:162,running:false},
+  {start:'11-27 00:05',end:'11-27 00:33',duration_min:28,running:true}
+];
+const last=rows[rows.length-1];
+$('updated').textContent=new Date(last.ts*1000).toLocaleTimeString('zh-CN',{hour12:false});
+$('temperature').textContent=fmt(last.temperature,0);
+$('current').textContent=fmt(last.current);
+gauge('gVct',last.vct,3,'V','#12365b');
+gauge('gOpd',last.opd,200,'W','#1a9c56');
+gauge('gRpd',last.rpd,200,'W','#d8342b');
+dualChart('chart1',rows,{lmax:200,ld:0,rmax:80,rd:0,
+  lines:[{key:'opd',max:200,color:'#1a9c56'},{key:'rpd',max:200,color:'#d8342b'},{key:'temperature',max:80,color:'#e07b16'}]});
+dualChart('chart2',rows,{lmax:3,ld:1,rmax:50,rd:0,
+  lines:[{key:'vct',max:3,color:'#12365b'},{key:'current',max:50,color:'#7b3fa1'}]});
+renderSessions(sessions);
+window.addEventListener('resize',()=>{
+  gauge('gVct',last.vct,3,'V','#12365b');gauge('gOpd',last.opd,200,'W','#1a9c56');gauge('gRpd',last.rpd,200,'W','#d8342b');
+  dualChart('chart1',rows,{lmax:200,ld:0,rmax:80,rd:0,lines:[{key:'opd',max:200,color:'#1a9c56'},{key:'rpd',max:200,color:'#d8342b'},{key:'temperature',max:80,color:'#e07b16'}]});
+  dualChart('chart2',rows,{lmax:3,ld:1,rmax:50,rd:0,lines:[{key:'vct',max:3,color:'#12365b'},{key:'current',max:50,color:'#7b3fa1'}]});
+});
+</script>
+</body>
+</html>

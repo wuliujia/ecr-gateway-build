@@ -1,0 +1,12 @@
+[Unit]
+Description=ECR gateway network self-check and auto provisioning
+After=network-online.target NetworkManager.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ecr_netwatch.sh
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

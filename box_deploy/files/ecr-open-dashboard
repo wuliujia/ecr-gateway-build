@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# 在 HDMI 桌面上等待本机面板就绪后，用 Chromium 全屏打开 8080 监控页
+# 无网也能打开：面板服务在本机 127.0.0.1，不依赖公网
+PORT="${DASHBOARD_PORT:-8080}"
+URL="http://127.0.0.1:${PORT}/"
+# 固定独立 profile：桌面「ECR 高级设置」会再开一个普通窗口的 Chromium 进 1880，
+# 两个实例不能共用 user-data-dir，否则第二个会被吞进 kiosk 实例而不显示。
+for _ in $(seq 1 30); do
+  curl -fsS -o /dev/null "$URL" && break
+  sleep 1
+done
+# 2GB 内存下的减负参数：限制渲染进程数、关闭后台常驻功能、降低 GPU 缓存
+# 画面是每 5 秒刷新的静态面板，不需要完整浏览器的重型特性
+exec chromium --no-sandbox --disable-gpu --disable-dev-shm-usage \
+  --disable-session-crashed-bubble --disable-infobars \
+  --disable-background-timer-throttling --disable-backgrounding-occluded-windows \
+  --disable-renderer-backgrounding --disable-extensions --disable-sync \
+  --disable-features=Translate,BackForwardCache,MediaRouter \
+  --js-flags="--max-old-space-size=192" \
+  --renderer-process-limit=2 --window-size=1280,720 \
+  --user-data-dir="${HOME}/.config/chromium-ecr-kiosk" \
+  --kiosk "$URL"

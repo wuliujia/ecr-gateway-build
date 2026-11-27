@@ -1,0 +1,180 @@
+[
+    {
+        "id": "ecr_tab",
+        "type": "tab",
+        "label": "ECR 微波功率源",
+        "disabled": false,
+        "info": "交接单固定架构：ESP32 -> MQTT(Mosquitto) -> Node-RED 数据处理中心 -> Web 可视化面板。Node-RED 负责脏数据过滤、防抖、单位换算/归一化、异常标记、上下线判断，规整后输出给采集服务与面板。"
+    },
+    {
+        "id": "nr_in_telemetry",
+        "type": "mqtt in",
+        "z": "ecr_tab",
+        "name": "原始遥测（ESP32）",
+        "topic": "ecr/microwave/telemetry",
+        "qos": "0",
+        "datatype": "json",
+        "broker": "ecr_broker",
+        "x": 160,
+        "y": 100,
+        "wires": [
+            [
+                "nr_process"
+            ]
+        ]
+    },
+    {
+        "id": "nr_process",
+        "type": "function",
+        "z": "ecr_tab",
+        "name": "清洗/防抖/换算/标记",
+        "func": "// 交接单要求：Node-RED 作为数据逻辑处理中心\n// 1) 脏数据过滤 2) 防抖/去重 3) 单位换算/归一化\n// 4) 异常标记 5) 规整统一输出给前端面板\n\nvar d = msg.payload;\nif (!d || typeof d !== 'object') return null;\n\nfunction num(v, def) {\n    var n = Number(v);\n    return isFinite(n) ? n : def;\n}\nfunction clamp(v, lo, hi) {\n    return Math.max(lo, Math.min(hi, v));\n}\n\n// 1) 脏数据过滤：缺设备 ID 丢弃；ts 过旧（NTP 未同步的 1970 数据）丢弃\nvar id = String(d.device_id || '').trim();\nvar ts = num(d.ts, 0);\nif (!id || ts < 1600000000) return null;\n\n// 2) 防抖/去重：同一时间戳只放行一次（固件 2 秒上报，ts 为秒级 epoch）\nvar key = 'last_ts_' + id;\nvar lastTs = flow.get(key) || 0;\nif (ts <= lastTs) return null;\nflow.set(key, ts);\nflow.set('tele_fresh_ts', Date.now());\n\n// 3) 单位换算/归一化：固件已完成三次多项式折算成功率，这里钳位到量程\n//    OPD/RPD 0-200W，Vct 0-3.3V，电流 0-50A，温度 -40-150℃\nvar vct  = clamp(num(d.vct, 0), 0, 3.3);\nvar opd  = clamp(num(d.opd, 0), 0, 200);\nvar rpd  = clamp(num(d.rpd, 0), 0, 200);\nvar cur  = clamp(num(d.current, 0), 0, 50);\nvar temp = clamp(num(d.temperature, 0), -40, 150);\n\n// 4) 异常标记：反射功率 > 20W 视为反射超限；温度 >= 35℃ 视为运行中\nvar rpdWarn = rpd > 20;\nvar running = temp >= 35;\n\n// 5) 规整统一输出（采集服务与面板共用字段口径）\nmsg.payload = {\n    ts: Math.floor(ts),\n    device_id: id,\n    device_name: d.device_name || 'ECR 微波功率源',\n    vct: Math.round(vct * 1000) / 1000,\n    opd: Math.round(opd * 100) / 100,\n    rpd: Math.round(rpd * 100) / 100,\n    current: Math.round(cur * 100) / 100,\n    temperature: Math.round(temp),\n    alarm: (num(d.alarm, 0) ? 1 : 0),\n    rpd_warn: rpdWarn,\n    running: running,\n    rssi: num(d.rssi, 0),\n    uptime: num(d.uptime, 0)\n};\nmsg.topic = 'ecr/microwave/processed';\nreturn msg;",
+        "outputs": 1,
+        "noerr": 0,
+        "x": 400,
+        "y": 100,
+        "wires": [
+            [
+                "nr_out_processed",
+                "nr_tpl"
+            ]
+        ]
+    },
+    {
+        "id": "nr_out_processed",
+        "type": "mqtt out",
+        "z": "ecr_tab",
+        "name": "规整数据 → 采集服务",
+        "topic": "ecr/microwave/processed",
+        "qos": "0",
+        "retain": "false",
+        "broker": "ecr_broker",
+        "x": 640,
+        "y": 70,
+        "wires": []
+    },
+    {
+        "id": "nr_tpl",
+        "type": "template",
+        "z": "ecr_tab",
+        "name": "转 CSV 行",
+        "field": "payload",
+        "fieldType": "msg",
+        "format": "handlebars",
+        "syntax": "mustache",
+        "template": "{{payload.ts}},{{payload.device_id}},{{payload.device_name}},{{payload.vct}},{{payload.opd}},{{payload.rpd}},{{payload.current}},{{payload.temperature}},{{payload.alarm}},{{payload.rpd_warn}},{{payload.rssi}},{{payload.uptime}}",
+        "x": 640,
+        "y": 130,
+        "wires": [
+            [
+                "nr_csv"
+            ]
+        ]
+    },
+    {
+        "id": "nr_csv",
+        "type": "file",
+        "z": "ecr_tab",
+        "name": "追加 telemetry.csv",
+        "filename": "/var/log/ecr/telemetry.csv",
+        "appendNewline": true,
+        "createDir": true,
+        "overwriteFile": "false",
+        "encoding": "utf8",
+        "x": 840,
+        "y": 130,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "nr_in_status",
+        "type": "mqtt in",
+        "z": "ecr_tab",
+        "name": "上下线状态（LWT）",
+        "topic": "ecr/microwave/status",
+        "qos": "0",
+        "datatype": "auto",
+        "broker": "ecr_broker",
+        "x": 160,
+        "y": 260,
+        "wires": [
+            [
+                "nr_status_process"
+            ]
+        ]
+    },
+    {
+        "id": "nr_status_process",
+        "type": "function",
+        "z": "ecr_tab",
+        "name": "状态判断/规整",
+        "func": "// 交接单要求：设备在线/离线状态判断\n// 把 LWT 的 online/offline 规整为统一字段，并做掉线兜底\nvar s = msg.payload;\nvar state = 'unknown';\nif (typeof s === 'string') {\n    state = s.trim().toLowerCase();\n} else if (s && typeof s === 'object') {\n    state = String(s.state || s.status || '').trim().toLowerCase();\n}\nif (state !== 'online' && state !== 'offline') return null;\n\n// 超过 3 分钟没收到遥测则强制判离线（掉线兜底）\nvar lastTele = flow.get('tele_fresh_ts') || 0;\nif (state === 'online' && Date.now() - lastTele > 180000) {\n    state = 'offline';\n}\n\nmsg.payload = {\n    ts: Math.floor(Date.now() / 1000),\n    device_id: 'ecr-01',\n    device_name: 'ECR 微波功率源',\n    state: state\n};\nmsg.topic = 'ecr/microwave/processed-status';\nreturn msg;",
+        "outputs": 1,
+        "noerr": 0,
+        "x": 400,
+        "y": 260,
+        "wires": [
+            [
+                "nr_out_status",
+                "nr_status_file"
+            ]
+        ]
+    },
+    {
+        "id": "nr_out_status",
+        "type": "mqtt out",
+        "z": "ecr_tab",
+        "name": "规整状态 → 采集服务",
+        "topic": "ecr/microwave/processed-status",
+        "qos": "0",
+        "retain": "false",
+        "broker": "ecr_broker",
+        "x": 640,
+        "y": 230,
+        "wires": []
+    },
+    {
+        "id": "nr_status_file",
+        "type": "file",
+        "z": "ecr_tab",
+        "name": "追加 status.csv",
+        "filename": "/var/log/ecr/status.csv",
+        "appendNewline": true,
+        "createDir": true,
+        "overwriteFile": "false",
+        "encoding": "utf8",
+        "x": 640,
+        "y": 290,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "nr_debug",
+        "type": "debug",
+        "z": "ecr_tab",
+        "name": "规整后数据",
+        "active": false,
+        "tosidebar": true,
+        "console": false,
+        "x": 840,
+        "y": 70,
+        "wires": []
+    },
+    {
+        "id": "ecr_broker",
+        "type": "mqtt-broker",
+        "name": "本机 Mosquitto",
+        "broker": "127.0.0.1",
+        "port": "1884",
+        "clientid": "nodered-ecr",
+        "usetls": false,
+        "compatmode": false,
+        "protocolVersion": "4",
+        "keepalive": "60",
+        "cleansession": true,
+        "autoUnsubscribe": true,
+        "closeExpireSecs": "0"
+    }
+]

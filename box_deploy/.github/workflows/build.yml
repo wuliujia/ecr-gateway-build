@@ -1,0 +1,132 @@
+name: Build ECR Gateway Image
+
+# 在线构建机顶盒固件：GitHub Actions 提供带 sudo 的 Ubuntu 环境，
+# 正好补齐本机缺少的 losetup / qemu / chroot，产出成品 .img.gz。
+#
+# 【重要】GitHub 只识别【仓库根目录】下的 .github/workflows/*.yml。
+#   本文件在「只把 box_deploy 目录作为仓库根推送」时就是根目录版本；
+#   若把整个项目作为仓库根推送，请用项目根的 .github/workflows/build.yml
+#   （两份内容一致，靠下方「应用构建参数」步骤自动识别目录布局）。
+#
+# 用法：
+#   1. 把项目推到自己的 GitHub 仓库（工作流必须在仓库根 .github/workflows/）
+#   2. 仓库 Settings → Actions → General → Workflow permissions 选「Read and write」
+#   3. 打开 Actions 页 → 选本工作流 → Run workflow，可设置内核/桌面开关
+#   4. 构建完成后在仓库 Releases 页下载 .img.gz 和 .img.gz.sha256
+
+on:
+  # 本机通过 GitHub 连接器推送文件，没有手动点 Run workflow 的入口，
+  # 因此"推送到 main"也必须能触发一次构建。paths-ignore 避免改文档误触发。
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'demo/**'
+  workflow_dispatch:
+    inputs:
+      kernel:
+        description: 'Armbian 内核版本（6.18.63 有 s905l3a-m401a 专用镜像，推荐）'
+        required: false
+        default: '6.18.63'
+      enable_desktop:
+        description: '是否预装 XFCE + Chromium 图形桌面'
+        type: boolean
+        default: true
+      release_tag:
+        description: 'Release 标签（留空自动用日期时间）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 环境检查
+        run: |
+          echo "=== 架构 ==="; uname -m
+          echo "=== 磁盘（需 > 12GB 可用）==="; df -h .
+          echo "=== loop 支持 ==="; command -v losetup
+
+      - name: 安装 qemu-user-static（chroot 运行 arm64）
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user-static binfmt-support
+          sudo update-binfmts --enable qemu-aarch64 2>/dev/null || true
+          qemu-aarch64-static --version | head -1
+
+      - name: 应用构建参数
+        env:
+          IN_KERNEL: ${{ inputs.kernel }}
+          IN_DESKTOP: ${{ inputs.enable_desktop }}
+        run: |
+          # push 触发时 inputs.* 为空，统一兜底成默认参数，
+          # 保证「推送即构建」与手动 Run workflow 走同一套配置。
+          KERNEL="${IN_KERNEL:-6.18.63}"
+          DESKTOP="${IN_DESKTOP:-true}"
+          echo "BUILD_KERNEL=$KERNEL" >> "$GITHUB_ENV"
+          echo "BUILD_DESKTOP=$DESKTOP" >> "$GITHUB_ENV"
+          # 兼容两种仓库布局：根目录即 box_deploy，或仓库内含 box_deploy 子目录
+          if [ -f box_deploy/build_image.sh ]; then
+            echo "DEPLOY_DIR=box_deploy" >> "$GITHUB_ENV"
+            D=box_deploy
+          elif [ -f build_image.sh ]; then
+            echo "DEPLOY_DIR=." >> "$GITHUB_ENV"
+            D=.
+          else
+            echo "找不到 build_image.sh"; exit 1
+          fi
+          sed -i "s|^ARMBIAN_KERNEL=.*|ARMBIAN_KERNEL=$KERNEL|" "$D/config.env"
+          if [ "$DESKTOP" = "true" ]; then
+            sed -i "s|^ENABLE_DESKTOP=.*|ENABLE_DESKTOP=yes|" "$D/config.env"
+          else
+            sed -i "s|^ENABLE_DESKTOP=.*|ENABLE_DESKTOP=no|" "$D/config.env"
+          fi
+          echo "=== 关键配置 ==="
+          grep -E '^(ARMBIAN_TAG|ARMBIAN_KERNEL|ENABLE_DESKTOP|BOX_IP_LAST_OCTET|U_BOOT|DTB_NAME)=' "$D/config.env"
+
+      - name: 构建镜像（下载 + chroot 预装 + 输出 .img.gz）
+        run: |
+          cd "${{ env.DEPLOY_DIR }}"
+          sudo bash build_image.sh
+
+      - name: 校验产物
+        run: |
+          cd "${{ env.DEPLOY_DIR }}/out"
+          ls -lh
+          cat *.sha256
+          sha256sum -c *.sha256
+
+      - name: 发布为 Release（镜像 > 500MB，artifact 放不下）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd "${{ env.DEPLOY_DIR }}/out"
+          TAG="${{ inputs.release_tag }}"
+          [ -n "$TAG" ] || TAG="ecr-gateway-$(date +%Y%m%d-%H%M)"
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "ECR Gateway $TAG" \
+            --notes "自动生成：UNT403A(S905L3A) Armbian 网关镜像。含 Mosquitto / Node-RED / 采集面板 / 图形桌面。" \
+            *.img.gz *.sha256
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: 构建摘要
+        run: |
+          {
+            echo "### ECR 网关镜像构建完成"
+            echo ""
+            echo "- Release 标签：**${{ env.RELEASE_TAG }}**"
+            echo "- 内核：${{ env.BUILD_KERNEL }}"
+            echo "- 图形桌面：${{ env.BUILD_DESKTOP }}"
+            echo "- 下载：仓库 Releases 页面的 .img.gz + .img.gz.sha256"
+            echo "- 写盘：Windows 用 balenaEtcher/Rufus（支持 .gz 自动解压），Linux 用 gunzip -c | dd"
+            echo "- 落 eMMC：上电后执行 armbian-install -m yes -a no -d meson-g12a-s905l3a-m401a"
+          } >> "$GITHUB_STEP_SUMMARY"

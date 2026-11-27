@@ -1,0 +1,9 @@
+# 镜像构建产物与中间文件（单个可达数 GB，切勿提交到 GitHub）
+out/
+work/
+*.img
+*.img.gz
+*.sha256
+
+# 说明：baseline_stable/*.bin 是已归档的产品端烧录固件（约 1MB），需保留入库。
+# .workbuddy/ 是项目数据目录，是否入库由你决定，默认不排除。

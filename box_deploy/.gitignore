@@ -1,0 +1,7 @@
+# 只把 box_deploy 作为仓库根推送时，这份 .gitignore 生效
+# 镜像构建产物与中间文件（单个可达数 GB，切勿提交到 GitHub）
+out/
+work/
+*.img
+*.img.gz
+*.sha256

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ECR 网络配网
+Comment=配置有线/无线并设 IP 为网段.132
+Exec=/usr/local/bin/ecr-desktop-setup
+Icon=network-workgroup
+Terminal=true
+NoDisplay=false
