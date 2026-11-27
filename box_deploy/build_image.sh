@@ -153,9 +153,20 @@ chmod +x "$PROV_DIR/provision_inside.sh" "$PROV_DIR/firstboot.sh" "$PROV_DIR/fil
 cp /usr/bin/qemu-aarch64-static "$STAGE/usr/bin/qemu-aarch64-static"
 
 # DNS for chroot
+# 基础镜像里 /etc/resolv.conf 常是符号链接；若指向宿主机绝对路径，
+# 直接 cp 会报 "are the same file"（GitHub Actions runner 上实测失败）。
+# 先记录原状态 -> 移除目标 -> 写入宿主机 DNS -> chroot 结束后原样恢复。
 mkdir -p "$STAGE/etc"
-cp "$STAGE/etc/resolv.conf" "$WORK_DIR/resolv.conf.bak" 2>/dev/null || true
-cp /etc/resolv.conf "$STAGE/etc/resolv.conf"
+RESOLV_LINK="$WORK_DIR/resolv.conf.link"
+RESOLV_BAK="$WORK_DIR/resolv.conf.bak"
+rm -f "$RESOLV_LINK" "$RESOLV_BAK"
+if [ -L "$STAGE/etc/resolv.conf" ]; then
+  readlink "$STAGE/etc/resolv.conf" > "$RESOLV_LINK"
+  rm -f "$STAGE/etc/resolv.conf"
+elif [ -f "$STAGE/etc/resolv.conf" ]; then
+  cp -a "$STAGE/etc/resolv.conf" "$RESOLV_BAK"
+fi
+cp --remove-destination /etc/resolv.conf "$STAGE/etc/resolv.conf"
 
 # ---------- 4. chroot 内安装全部环境与软件 ----------
 log "在 chroot 内安装并配置（这一步耗时最长）"
@@ -163,8 +174,13 @@ chroot "$STAGE" /usr/bin/qemu-aarch64-static /bin/bash \
   /root/ecr-provision/provision_inside.sh \
   || fail "chroot 预装失败，请查看上方日志"
 
-# 恢复镜像自身的 resolv.conf
-cp "$WORK_DIR/resolv.conf.bak" "$STAGE/etc/resolv.conf" 2>/dev/null || true
+# 恢复镜像自身的 resolv.conf（符号链接或普通文件，按原样还原）
+rm -f "$STAGE/etc/resolv.conf"
+if [ -f "$RESOLV_LINK" ]; then
+  ln -s "$(cat "$RESOLV_LINK")" "$STAGE/etc/resolv.conf"
+elif [ -f "$RESOLV_BAK" ]; then
+  cp -a "$RESOLV_BAK" "$STAGE/etc/resolv.conf"
+fi
 rm -f "$STAGE/usr/bin/qemu-aarch64-static"
 
 # ---------- 5. 卸载并输出成品 ----------
