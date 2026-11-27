@@ -13,7 +13,7 @@
 #      RTL8188EU 驱动 / NTP / 首启动脚本
 #   5. 卸载、压缩并输出 .img.gz + sha256
 #
-# 产物：out/ECR-Gateway-<kernel>-<date>.img.gz + .img.gz.sha256
+# 产物：out/ECR-Gateway-<kernel>-<日期-时分>.img.gz + .img.gz.sha256
 # ============================================================
 set -euo pipefail
 
@@ -28,6 +28,9 @@ BOOT="$STAGE/boot"
 LOOP=""
 MNT_ROOT=0
 MNT_BOOT=0
+MNT_PROC=0
+MNT_SYS=0
+MNT_PTS=0
 
 log() { printf '\n[%s] %s\n' "$(date '+%H:%M:%S')" "$*"; }
 fail() { printf '\n[ERROR] %s\n' "$*" >&2; exit 1; }
@@ -35,6 +38,9 @@ fail() { printf '\n[ERROR] %s\n' "$*" >&2; exit 1; }
 cleanup() {
   set +e
   if [ "$MNT_BOOT" = 1 ]; then umount "$BOOT" 2>/dev/null; fi
+  if [ "$MNT_PTS" = 1 ]; then umount "$STAGE/dev/pts" 2>/dev/null; fi
+  if [ "$MNT_SYS" = 1 ]; then umount "$STAGE/sys" 2>/dev/null; fi
+  if [ "$MNT_PROC" = 1 ]; then umount "$STAGE/proc" 2>/dev/null; fi
   if [ "$MNT_ROOT" = 1 ]; then umount "$STAGE" 2>/dev/null; fi
   if [ -n "$LOOP" ]; then losetup -d "$LOOP" 2>/dev/null; fi
   set -e
@@ -168,6 +174,31 @@ elif [ -f "$STAGE/etc/resolv.conf" ]; then
 fi
 cp --remove-destination /etc/resolv.conf "$STAGE/etc/resolv.conf"
 
+# ---------- 3.5 修复 chroot 内的基础设备节点 ----------
+# ophub 镜像打包后 /dev/null 等设备节点常退化成普通文件。实测在 Actions 上会导致：
+#   apt-key: cannot create /dev/null: Permission denied
+#   E: gpgv ... neither seems installed  ->  apt update 拿到过期索引
+#   E: Failed to fetch .../chromium_..._arm64.deb 404 -> 图形桌面安装失败
+# 因此强制把关键节点重建为字符设备，并挂载 proc/sys/devpts。
+log "修复 chroot /dev 设备节点并挂载虚拟文件系统"
+mkdir -p "$STAGE/proc" "$STAGE/sys" "$STAGE/dev/pts"
+mkdev() {  # name type major minor mode
+  local d="$STAGE/dev/$1"
+  if [ ! -c "$d" ] && [ ! -b "$d" ]; then
+    rm -f "$d"
+    mknod -m "$5" "$d" "$2" "$3" "$4" || fail "创建 $d 失败"
+  fi
+}
+mkdev null    c 1 3 666
+mkdev zero    c 1 5 666
+mkdev random  c 1 8 666
+mkdev urandom c 1 9 666
+mkdev tty     c 5 0 666
+mkdev ptmx    c 5 2 666
+if mount -t proc   proc   "$STAGE/proc";    then MNT_PROC=1; else log "警告：proc 挂载失败"; fi
+if mount -t sysfs  sysfs  "$STAGE/sys";     then MNT_SYS=1;  else log "警告：sysfs 挂载失败"; fi
+if mount -t devpts devpts "$STAGE/dev/pts"; then MNT_PTS=1;  else log "警告：devpts 挂载失败"; fi
+
 # ---------- 4. chroot 内安装全部环境与软件 ----------
 log "在 chroot 内安装并配置（这一步耗时最长）"
 chroot "$STAGE" /usr/bin/qemu-aarch64-static /bin/bash \
@@ -183,13 +214,37 @@ elif [ -f "$RESOLV_BAK" ]; then
 fi
 rm -f "$STAGE/usr/bin/qemu-aarch64-static"
 
+# ---------- 4.5 镜像内容自检（不信日志，只信文件） ----------
+# 只要在镜像里少了任何一个关键组件，就当场失败，绝不产出"看起来成功"的残次镜像。
+log "镜像内容自检"
+[ -f "$STAGE/etc/systemd/system/nodered.service" ] || fail "缺少 Node-RED systemd unit"
+grep -q '^ExecStart=.*node-red' "$STAGE/etc/systemd/system/nodered.service" \
+  || fail "Node-RED unit 的 ExecStart 异常"
+[ -f "$STAGE/usr/local/bin/ecr_collector.py" ]     || fail "缺少采集与 Web 面板服务"
+[ -f "$STAGE/root/.node-red/flows.json" ]          || fail "缺少 Node-RED flow.json"
+[ -f "$STAGE/etc/mosquitto/mosquitto.conf" ]       || fail "缺少 Mosquitto 配置"
+if [ "${ENABLE_DESKTOP:-no}" = "yes" ]; then
+  [ -x "$STAGE/usr/bin/chromium" ]                 || fail "缺少 Chromium（HDMI 面板无法显示）"
+  [ -f "$STAGE/etc/lightdm/lightdm.conf" ]        || fail "缺少 LightDM 自动登录配置"
+  readlink "$STAGE/etc/systemd/system/default.target" | grep -q 'graphical.target' \
+    || fail "默认启动目标未切到 graphical.target"
+  [ -f "$STAGE/usr/local/bin/ecr-open-editor" ]   || fail "缺少 Node-RED 编辑器桌面入口"
+else
+  log "ENABLE_DESKTOP=no：跳过图形组件检查（纯命令行镜像）"
+fi
+log "自检通过"
+
 # ---------- 5. 卸载并输出成品 ----------
 log "卸载并生成校验值"
 if [ "$MNT_BOOT" = 1 ]; then umount "$BOOT"; MNT_BOOT=0; fi
+if [ "$MNT_PTS" = 1 ]; then umount "$STAGE/dev/pts"; MNT_PTS=0; fi
+if [ "$MNT_SYS" = 1 ]; then umount "$STAGE/sys"; MNT_SYS=0; fi
+if [ "$MNT_PROC" = 1 ]; then umount "$STAGE/proc"; MNT_PROC=0; fi
 umount "$STAGE"; MNT_ROOT=0
 losetup -d "$LOOP"; LOOP=""
 
-FINAL="$OUT_DIR/ECR-Gateway-${ARMBIAN_KERNEL}-$(date +%Y%m%d).img"
+# 带时分：同一天多次重建也不会覆盖上一次归档固件（主线要求每次定稿独立留档）
+FINAL="$OUT_DIR/ECR-Gateway-${ARMBIAN_KERNEL}-$(date +%Y%m%d-%H%M).img"
 mv -f "$IMG_FILE" "$FINAL"
 
 # 关键：GitHub Release 单资产上限 2GB，裸 .img 常有 4-8GB，必须先压缩。

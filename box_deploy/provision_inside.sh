@@ -99,10 +99,28 @@ install -m 0644 "$PROV/files/ecr-netwatch.timer" /etc/systemd/system/ecr-netwatc
 
 if [ "${ENABLE_DESKTOP:-no}" = "yes" ]; then
   log "安装轻量图形桌面（XFCE + Chromium + 鼠标配网，HDMI 本机操作）"
-  apt-get install -y -qq --no-install-recommends \
-    xfce4 xfce4-terminal lightdm lightdm-gtk-greeter chromium \
-    fonts-wqy-microhei network-manager-gnome dbus-x11 sudo \
-    || echo "警告：桌面安装失败，将退回命令行（键盘仍可配网）"
+  # HDMI 本机显示是交付必需功能，安装失败必须让整次构建失败，绝不静默降级。
+  # Debian security 的 chromium 迭代很快，旧索引会 404；装前刷新索引并重试一次。
+  DESKTOP_PKGS="xfce4 xfce4-terminal lightdm lightdm-gtk-greeter chromium \
+    fonts-wqy-microhei network-manager-gnome dbus-x11 sudo"
+  DESKTOP_OK=0
+  for attempt in 1 2; do
+    apt-get update -qq || true
+    if apt-get install -y -qq --no-install-recommends $DESKTOP_PKGS; then
+      DESKTOP_OK=1; break
+    fi
+    log "桌面安装第 $attempt 次失败，刷新索引后以 --fix-missing 重试"
+    if apt-get install -y -qq --no-install-recommends --fix-missing $DESKTOP_PKGS; then
+      DESKTOP_OK=1; break
+    fi
+  done
+  if [ "$DESKTOP_OK" != 1 ]; then
+    # 绝不能留下 graphical.target 却没有显示管理器，否则上电会卡在图形目标。
+    ln -sf /lib/systemd/system/multi-user.target /etc/systemd/system/default.target
+    rm -f /etc/systemd/system/display-manager.service
+    echo "错误：图形桌面安装失败（HDMI 本机显示为必需功能，不静默降级）" >&2
+    exit 1
+  fi
   # 普通用户自动登录（免密 sudo 便于一键配网；现场实验室设备）
   groupadd sudo 2>/dev/null || true
   id -u "$DESKTOP_USER" >/dev/null 2>&1 \
