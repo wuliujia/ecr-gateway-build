@@ -273,6 +273,8 @@ armbian-install -m yes -a no -d meson-g12a-s905l3a-m401a
 10. **1880 编辑器免密**——见 3.5.1，局域网内任意设备可部署流程；接入不可信网络前请按 `settings.js` 注释启用 `adminAuth`。
 11. **端口为固定约定**——8080/1880/1883/1884 在各文件默认值已一致；若改 `config.env` 端口，必须同步改 `ecr-collector.service`、`settings.js`、`mosquitto.conf`、`flow.json`、`ecr_collector.py` 与 ESP32，只改一处会造成链路断裂。
 12. **状态离线兜底较弱**——Node-RED 的「3 分钟无遥测判离线」只在收到 `status` 消息时触发；若设备彻底掉线且 LWT 未发出，面板可能停留在「在线」。需要更强兜底可在 flow 里加 `inject` 定时节点，当前按交接单固定架构未改动。
+13. **在线构建的两个已修坑（v3.10）**——① 基础镜像内 `/dev/null` 等设备节点在打包后可能退化成普通文件，导致 `apt-key` 报 `cannot create /dev/null: Permission denied`、gpgv 不可用、`apt-get update` 拿不到新索引，进而 Debian security 上的 `chromium` 旧版本 deb 返回 404、图形桌面静默安装失败；`build_image.sh` 现在 chroot 前用 `mknod` 重建关键字符设备并挂载 proc/sysfs/devpts。② 早期 `provision_inside.sh` 桌面安装失败只打印警告继续，还会把 `default.target` 指向没有装上的 lightdm，出现「构建 success、HDMI 却无画面」；现在桌面安装为**硬失败**（刷新索引 + `--fix-missing` 重试，两次失败即回滚 `multi-user.target` 并退出），且 `build_image.sh` 有「4.5 镜像内容自检」逐文件核验 Node-RED unit / 采集服务 / flow / Mosquitto / Chromium / lightdm / graphical.target / 编辑器入口，缺任一项构建直接失败。历史镜像 `ECR-Gateway-6.18.63-20261127.img.gz`（v3.9）即因该问题**不可用于交付**，仅作构建链验证基线。
+14. **在线构建机不要依赖 loop 分区节点**——GitHub Actions runner 上 `losetup -fP --show` 偶发扫描不出 `p1/p2`，表现为 `mount(2) system call failed: No such file or directory`（第三次在线构建即因此失败）。`build_image.sh` 现用 `sfdisk --json` 读分区起始扇区，按偏移以 `losetup -o` / `mount -o loop,offset=` 挂载，与 runner 的 loop 分区扫描行为无关。
 
 ## 6. 建议的下一步
 
